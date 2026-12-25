@@ -1,6 +1,6 @@
 [package]
 name = "video-mic"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Clean, even mic sound for every app on Linux, with live controls"

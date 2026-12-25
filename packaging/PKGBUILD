@@ -1,5 +1,5 @@
 pkgname=video-mic
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Clean, even mic sound for every app on Linux, with live controls"
 arch=(x86_64 aarch64)

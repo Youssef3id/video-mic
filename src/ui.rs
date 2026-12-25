@@ -65,12 +65,15 @@ struct App {
     edited: Instant,
     /// Volume being dragged, kept until PipeWire reports it back.
     volume: Option<(u64, f32, Instant)>,
-    taps: Option<(String, Tap, Tap)>,
+    /// Filter state they were opened for, plain mic, and processed sound (only while the effect is on).
+    taps: Option<((String, bool), Tap, Option<Tap>)>,
     retry_taps: Instant,
     meters: [f32; 2],
     last_frame: Instant,
     job: Job,
-    clips: Option<[PathBuf; 2]>,
+    /// The mic the current recording started on, so a level is never applied to a different one.
+    job_mic: (String, String),
+    clips: Vec<PathBuf>,
     player: Option<(usize, Child)>,
     note: Option<(String, bool)>,
     preset_name: String,
@@ -88,7 +91,7 @@ impl App {
         Self {
             backend: Backend::start(s.clone(), move || ctx.request_repaint()),
             s, state: State::default(), edited: now, volume: None, taps: None, retry_taps: now, meters: [-60.0; 2], last_frame: now,
-            job: Job::None, clips: None, player: None, note: warning.map(|w| (w, true)), preset_name: String::new(), first_sync: true,
+            job: Job::None, job_mic: Default::default(), clips: vec![], player: None, note: warning.map(|w| (w, true)), preset_name: String::new(), first_sync: true,
             screenshot: std::env::var_os("VIDEO_MIC_SCREENSHOT").map(|p| (p.into(), now + Duration::from_secs(if demo.is_some() { 9 } else { 3 }))),
             demo,
         }
@@ -111,41 +114,45 @@ impl App {
         }
         if self.volume.is_some_and(|v| v.2.elapsed() > Duration::from_secs(2)) { self.volume = None; }
 
-        let group = self.state.filter.as_ref().map(|f| f.group.clone());
-        let stale = self.taps.as_ref().is_some_and(|(g, a, b)| Some(g) != group.as_ref() || a.ended() || b.ended());
-        if stale { self.taps = None; self.retry_taps = Instant::now() + Duration::from_secs(1); if self.job != Job::None { self.job = Job::None; self.note = Some(("The mic changed while recording. Try again.".into(), true)); } }
+        let group = self.state.filter.as_ref().map(|f| (f.group.clone(), f.enabled));
+        let switched = self.job != Job::None && self.job_mic != self.mic_key();
+        let stale = switched || self.taps.as_ref().is_some_and(|(g, a, b)| Some(g) != group.as_ref() || a.ended() || b.as_ref().is_some_and(Tap::ended));
+        if stale { self.taps = None; self.retry_taps = Instant::now() + Duration::from_millis(300); if self.job != Job::None { self.job = Job::None; self.note = Some(("The mic or the effect changed while recording. Try again.".into(), true)); } }
         if self.taps.is_none() && self.retry_taps <= Instant::now() && let Some(f) = &self.state.filter {
-            match (Tap::raw(f), Tap::processed()) {
-                (Ok(a), Ok(b)) => self.taps = Some((f.group.clone(), a, b)),
+            match (Tap::raw(f), f.enabled.then(Tap::processed).transpose()) {
+                (Ok(a), Ok(b)) => self.taps = Some(((f.group.clone(), f.enabled), a, b)),
                 (Err(e), _) | (_, Err(e)) => { self.note = Some((e, true)); self.retry_taps = Instant::now() + Duration::from_secs(10); }
             }
         }
         let fall = 40.0 * self.last_frame.elapsed().as_secs_f32();
         self.last_frame = Instant::now();
-        let peaks = self.taps.as_ref().map_or([0.0; 2], |(_, a, b)| [a.take_peak(), b.take_peak()]);
+        let peaks = self.taps.as_ref().map_or([0.0; 2], |(_, a, b)| { let p = a.take_peak(); [p, b.as_ref().map_or(p, Tap::take_peak)] });
         for (m, p) in self.meters.iter_mut().zip(peaks) { *m = (20.0 * (p + 1e-6).log10()).max(*m - fall).clamp(-60.0, 0.0); }
         if self.player.as_mut().is_some_and(|(_, c)| !matches!(c.try_wait(), Ok(None))) { self.player = None; }
         self.finish_job();
     }
 
+    fn mic_key(&self) -> (String, String) { self.state.mic().map(|m| (m.name.clone(), m.label.clone())).unwrap_or_default() }
+
     fn begin(&mut self, job: Job) {
         let Some((_, a, b)) = &self.taps else { return };
-        a.record(true); b.record(true);
+        a.record(true); if let Some(b) = b { b.record(true); }
         if let Some((_, mut c)) = self.player.take() { let _ = c.kill(); let _ = c.wait(); }
         self.job = job; self.note = None;
+        self.job_mic = self.mic_key();
     }
 
     fn finish_job(&mut self) {
         let (Job::Level(t) | Job::Test(t)) = self.job else { return };
         if t.elapsed().as_secs_f32() < SECONDS { return }
         let Some((_, a, b)) = &self.taps else { return };
-        let (raw, out) = (a.record(false), b.record(false));
+        let (raw, out) = (a.record(false), b.as_ref().map(|b| b.record(false)));
         let was = std::mem::replace(&mut self.job, Job::None);
         if matches!(was, Job::Test(_)) {
             let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
-            let paths = [dir.join("video-mic-original.wav"), dir.join("video-mic-processed.wav")];
-            match std::fs::write(&paths[0], audio::wav(&raw)).and_then(|_| std::fs::write(&paths[1], audio::wav(&out))) {
-                Ok(()) => { self.clips = Some(paths); self.play(1); }
+            let clips: Vec<_> = std::iter::once(("video-mic-original.wav", raw)).chain(out.map(|o| ("video-mic-processed.wav", o))).map(|(n, x)| (dir.join(n), x)).collect();
+            match clips.iter().try_for_each(|(p, x)| std::fs::write(p, audio::wav(x))) {
+                Ok(()) => { self.clips = clips.into_iter().map(|c| c.0).collect(); self.play(self.clips.len() - 1); }
                 Err(e) => self.note = Some((format!("Can't save the test recording: {e}"), true)),
             }
             return;
@@ -171,8 +178,8 @@ impl App {
 
     fn play(&mut self, which: usize) {
         if let Some((n, mut c)) = self.player.take() { let _ = c.kill(); let _ = c.wait(); if n == which { return } }
-        let Some(p) = &self.clips else { return };
-        match std::process::Command::new("pw-play").arg(&p[which]).spawn() {
+        let Some(p) = self.clips.get(which) else { return };
+        match std::process::Command::new("pw-play").arg(p).spawn() {
             Ok(c) => self.player = Some((which, c)),
             Err(e) => self.note = Some((format!("Can't play: {e}"), true)),
         }
@@ -206,7 +213,17 @@ impl App {
                 let label = mic.as_ref().map_or("No mic found".to_string(), |m| m.label.clone());
                 egui::ComboBox::from_id_salt("mic").width(ui.available_width()).truncate().selected_text(label).show_ui(ui, |ui| {
                     for m in &self.state.mics {
-                        if ui.selectable_label(m.name == self.state.default_mic, &m.label).clicked() { self.backend.send(Cmd::SetMic(m.id)); }
+                        let current = m.name == self.state.default_mic;
+                        if m.ports.len() < 2 {
+                            if ui.selectable_label(current, &m.label).clicked() { self.backend.send(Cmd::SetMic(m.id)); }
+                            continue;
+                        }
+                        for p in &m.ports {
+                            let text = if p.available || p.active { p.label.clone() } else { format!("{} (not available now)", p.label) };
+                            let r = ui.add_enabled(p.available || p.active, egui::Button::selectable(current && p.active, text))
+                                .on_disabled_hover_text("Not plugged in, or switched off by the computer while a headset is connected");
+                            if r.clicked() { self.backend.send(if p.active { Cmd::SetMic(m.id) } else { Cmd::SetPort(m.id, p.clone()) }); }
+                        }
                     }
                     ui.separator();
                     if ui.button("Choose automatically").on_hover_text("Switches when you plug in a headset").clicked() { self.backend.send(Cmd::AutoMic); }
@@ -276,11 +293,13 @@ impl App {
     fn test_card(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             ui.label(RichText::new("Hear yourself").strong());
+            if !self.s.enabled { ui.label(RichText::new("Turn the effect on to compare it with your plain mic.").color(DIM)); }
             ui.horizontal(|ui| {
                 let text = if let Job::Test(t) = self.job { format!("Recording… {:.0}", (SECONDS - t.elapsed().as_secs_f32()).max(0.0).ceil()) } else { "Record 6 seconds".into() };
                 if ui.add_enabled(self.job == Job::None && self.taps.is_some(), egui::Button::new(text)).clicked() { self.begin(Job::Test(Instant::now())); }
-                if self.clips.is_some() && self.job == Job::None {
+                if !self.clips.is_empty() && self.job == Job::None {
                     for (i, n) in [(1, "With effect"), (0, "Plain mic")] {
+                        if i >= self.clips.len() { continue }
                         if chip(ui, n, self.player.as_ref().is_some_and(|p| p.0 == i)).on_hover_text("Click to play or stop").clicked() { self.play(i); }
                     }
                 }
@@ -333,7 +352,8 @@ impl eframe::App for App {
 impl Drop for App {
     fn drop(&mut self) {
         if let Some((_, c)) = &mut self.player { let _ = c.kill(); let _ = c.wait(); }
-        for p in self.clips.iter().flatten() { let _ = std::fs::remove_file(p); }
+        let dir = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        for n in ["video-mic-original.wav", "video-mic-processed.wav"] { let _ = std::fs::remove_file(dir.join(n)); }
     }
 }
 
