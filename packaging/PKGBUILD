@@ -1,0 +1,27 @@
+pkgname=video-mic
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Clean, even mic sound for every app on Linux, with live controls"
+arch=(x86_64 aarch64)
+url="https://github.com/Youssef3id/video-mic"
+license=(MIT)
+depends=(pipewire pipewire-audio 'wireplumber>=0.5' deepfilternet-ladspa swh-plugins libglvnd libxkbcommon)
+makedepends=(cargo)
+options=(!lto)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=(SKIP)
+
+build() {
+  cd "$pkgname-$pkgver"
+  cargo build --release --locked --target-dir target
+}
+check() {
+  cd "$pkgname-$pkgver"
+  cargo test --release --locked --target-dir target
+}
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/video-mic -t "$pkgdir/usr/bin"
+  install -Dm644 assets/video-mic.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+}

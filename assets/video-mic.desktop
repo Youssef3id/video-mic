@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=Video Mic
+Comment=Control how your mic sounds in calls
+Exec=video-mic
+Icon=audio-input-microphone
+Categories=AudioVideo;Audio;
+Keywords=mic;microphone;voice;noise;
+StartupWMClass=video-mic
+Actions=On;Off;
+
+[Desktop Action On]
+Name=Turn on
+Exec=video-mic on
+
+[Desktop Action Off]
+Name=Turn off
+Exec=video-mic off

@@ -1,0 +1,17 @@
+[package]
+name = "video-mic"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Clean, even mic sound for every app on Linux, with live controls"
+license = "MIT"
+keywords = ["pipewire", "microphone", "noise-suppression", "audio", "linux"]
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+strip = true
